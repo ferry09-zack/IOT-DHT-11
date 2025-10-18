@@ -1,0 +1,319 @@
+// ======================== LIBRARY ========================
+#include <WiFi.h>                     // Library untuk koneksi WiFi (ESP32)
+#include <WiFiClient.h>               // Library untuk membuat koneksi client TCP/IP
+#include <WiFiClientSecure.h>         // Library untuk koneksi HTTPS (Telegram)
+#include <UniversalTelegramBot.h>     // Library untuk Telegram Bot
+#include "ThingSpeak.h"               // Library untuk komunikasi dengan ThingSpeak (IoT)
+#include <Wire.h>                     // Library komunikasi I2C (untuk OLED & RTC)
+#include <Adafruit_GFX.h>             // Library grafis umum Adafruit
+#include <Adafruit_SSD1306.h>         // Library driver OLED SSD1306
+#include <RTClib.h>                   // Library untuk Real Time Clock DS3231
+#include <DHT.h>                      // Library sensor suhu & kelembapan DHT
+#include <SPI.h>                      // Library SPI (untuk komunikasi SD card)
+#include <SD.h>                       // Library akses file microSD
+#include <WiFiManager.h>              // Library untuk manajemen koneksi WiFi otomatis
+
+// ======================== KONFIGURASI WIFI & API ========================
+const char* ssid = "FELISA";          // Nama jaringan WiFi
+const char* password = "F9L16S26*";   // Password WiFi
+
+unsigned long myChannelNumber = 3120671;     // Nomor channel ThingSpeak
+const char* myWriteAPIKey = "5CSEE1VBBCXT7T1X"; // Write API Key ThingSpeak
+
+#define BOT_TOKEN "8395865513:AAG3M6Fpe9gBaCSwJyF793Jy0adYm70FUS4"  // Token Telegram Bot
+#define CHAT_ID "8395865513"  // Chat ID tujuan pengiriman pesan Telegram
+
+WiFiClient client;                  // Objek client biasa (untuk ThingSpeak)
+WiFiClientSecure secureClient;      // Objek client aman (HTTPS untuk Telegram)
+UniversalTelegramBot bot(BOT_TOKEN, secureClient); // Inisialisasi bot Telegram
+
+// ======================== KONFIGURASI HARDWARE ========================
+#define SCREEN_WIDTH 128              // Lebar layar OLED
+#define SCREEN_HEIGHT 64              // Tinggi layar OLED
+#define OLED_RESET -1                 // Pin reset OLED (-1 artinya tidak digunakan)
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET); // Objek display OLED
+
+#define DHTPIN 14                     // Pin data sensor DHT
+#define DHTTYPE DHT11                 // Jenis sensor DHT (DHT11)
+DHT dht(DHTPIN, DHTTYPE);             // Inisialisasi sensor DHT
+
+RTC_DS3231 rtc;                       // Objek RTC DS3231
+#define SD_CS 5                       // Chip Select pin untuk microSD
+
+// ======================== VARIABEL PROGRAM =========================
+const unsigned long intervalLogging = 5000;     // Interval logging data (5 detik)
+const unsigned long intervalThingSpeak = 20000; // Interval kirim data ke ThingSpeak (20 detik)
+const unsigned long intervalTelegram = 60000;   // Interval kirim otomatis ke Telegram (60 detik)
+const unsigned long BOT_MTBS = 1000;            // Interval polling pesan Telegram (1 detik)
+
+unsigned long lastLogMillis = 0;    // Waktu terakhir logging
+unsigned long lastTSMillis = 0;     // Waktu terakhir kirim ThingSpeak
+unsigned long lastTGMillis = 0;     // Waktu terakhir kirim Telegram otomatis
+unsigned long lastBotMillis = 0;    // Waktu terakhir cek pesan Telegram
+
+float suhu = 0.0;                   // Variabel suhu
+float kelembapan = 0.0;             // Variabel kelembapan
+#define SUHU_BATAS 35.0             // Batas suhu peringatan
+bool sudahKirimPeringatan = false;  // Status apakah peringatan sudah dikirim
+
+// ======================== LOGO DAN SPLASH SCREEN =========================
+const unsigned char logo24x24 [] PROGMEM = {
+  // Data bitmap logo 24x24 piksel disimpan di memori program (PROGMEM)
+  0x00,0x00,0x00,0x00,0x0E,0x00,0x00,0x1F,0x80,0x00,0x1F,0x80,0x00,0x0E,0x00,0x00,0x00,0x00,
+  0x01,0xFF,0x80,0x03,0xFF,0xC0,0x07,0xFF,0xE0,0x07,0xFF,0xE0,0x07,0x83,0xE0,0x07,0x03,0xE0,
+  0x07,0x03,0xE0,0x07,0x03,0xE0,0x07,0x83,0xE0,0x07,0xFF,0xE0,0x03,0xFF,0xC0,0x01,0xFF,0x80,
+  0x00,0x7E,0x00,0x00,0x7E,0x00,0x00,0x7E,0x00,0x00,0x3C,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+};
+
+// Fungsi menampilkan logo dan teks "Program to FERSAAA" saat awal hidup
+void splashScreen() {
+  display.clearDisplay(); // Hapus tampilan layar
+
+  int logoW = 48, logoH = 48; // Ukuran logo diperbesar 2x (24x24 jadi 48x48)
+  int x = (SCREEN_WIDTH - logoW) / 2; // Posisi tengah horizontal
+  int y = 4; // Posisi vertikal agar ada ruang teks di bawah
+
+  // Gambar logo pixel demi pixel dengan pembesaran 2x
+  for (int i = 0; i < 24; i++) {
+    for (int j = 0; j < 24; j++) {
+      if (pgm_read_byte(&logo24x24[i * 3 + (j / 8)]) & (128 >> (j % 8))) {
+        display.fillRect(x + j * 2, y + i * 2, 2, 2, SSD1306_WHITE); // Kotak 2x2
+      }
+    }
+  }
+
+  display.setTextColor(SSD1306_WHITE); // Warna teks putih
+  display.setTextSize(1);              // Ukuran teks kecil
+  int textWidth = 12 * 6;              // Perkiraan lebar teks
+  int textX = (SCREEN_WIDTH - textWidth) / 2; // Posisi teks di tengah
+  display.setCursor(textX, y + logoH + 3);    // Posisi teks di bawah logo
+  display.print("Program to FERSAAA");        // Teks yang ditampilkan
+
+  display.display();   // Tampilkan hasil di layar
+  delay(2500);         // Tahan tampilan selama 2.5 detik
+  display.clearDisplay(); // Bersihkan layar lagi
+}
+
+// ======================== STATUS PERANGKAT =========================
+bool RTC_ok = false;      // Status RTC berhasil atau tidak
+bool OLED_ok = false;     // Status OLED berhasil atau tidak
+bool MICRO_SD_ok = false; // Status microSD berhasil atau tidak
+bool DHT11_ok = false;    // Status DHT11 berhasil atau tidak
+
+// Tampilkan status perangkat di OLED
+void tampilkanStatusPerangkat() {
+  display.clearDisplay();                // Bersihkan layar
+  display.setTextSize(1);                // Ukuran teks kecil
+  display.setTextColor(SSD1306_WHITE);   // Warna teks putih
+  display.setCursor(0, 0);               // Posisi awal
+  display.println("Status Perangkat:");  // Teks judul
+
+  display.setCursor(0, 15);
+  display.print("RTC: ");
+  display.println(RTC_ok ? "OK" : "GAGAL"); // Tampilkan status RTC
+
+  display.setCursor(0, 27);
+  display.print("OLED: ");
+  display.println(OLED_ok ? "OK" : "GAGAL"); // Status OLED
+
+  display.setCursor(0, 39);
+  display.print("DHT11: ");
+  display.println(DHT11_ok ? "OK" : "GAGAL"); // Status DHT11
+
+  display.setCursor(0, 51);
+  display.print("SD Card: ");
+  display.println(MICRO_SD_ok ? "OK" : "GAGAL"); // Status SD Card
+
+  display.display(); // Tampilkan hasil ke OLED
+  delay(3000);       // Tahan 3 detik
+}
+
+// ======================== FUNGSI LAIN =========================
+void updateSensor() {
+  suhu = dht.readTemperature();      // Baca suhu dari sensor DHT
+  kelembapan = dht.readHumidity();   // Baca kelembapan dari sensor DHT
+}
+
+String waktuSekarang() {
+  DateTime now = rtc.now();          // Ambil waktu saat ini dari RTC
+  char buf[25];
+  sprintf(buf, "%02d/%02d/%04d %02d:%02d:%02d",
+          now.day(), now.month(), now.year(),
+          now.hour(), now.minute(), now.second()); // Format ke bentuk tanggal & jam
+  return String(buf);                // Kembalikan sebagai string
+}
+
+// Gambar header di OLED (logo kecil, nama, tanggal, waktu)
+void drawHeader(const String &dtString) {
+  display.setTextSize(1);                                     // Ukuran teks kecil
+  display.drawBitmap(0, 0, logo24x24, 24, 24, SSD1306_WHITE); // Gambar logo kiri atas
+  display.setCursor(26, 0);                                   // Posisi teks
+  display.setTextColor(SSD1306_WHITE);                        // Warna teks putih
+  display.println("FERSAAA");                                 // Nama
+  display.setCursor(26, 10);
+  display.print(dtString.substring(0, 10));                    // Tampilkan tanggal
+  display.setCursor(26, 18);
+  display.print(dtString.substring(11));                       // Tampilkan waktu
+  display.drawFastHLine(0, 26, SCREEN_WIDTH, SSD1306_WHITE);   // Garis bawah header
+}
+
+// Simpan data suhu & kelembapan ke file CSV di microSD
+void simpanCSVtoSD() {
+  if (!SD.begin(SD_CS)) return;               // Jika SD gagal, keluar fungsi
+  DateTime now = rtc.now();                   // Ambil waktu sekarang
+  char tanggal[11], waktu[9];
+  sprintf(tanggal, "%02d/%02d/%04d", now.day(), now.month(), now.year());
+  sprintf(waktu, "%02d:%02d:%02d", now.hour(), now.minute(), now.second());
+  File f = SD.open("/data.csv", FILE_APPEND); // Buka file CSV, tambah data
+  if (f) {
+    f.printf("%s,%s,%.2f,%.2f\n", tanggal, waktu, suhu, kelembapan); // Simpan data
+    f.close();                                                        // Tutup file
+    Serial.println("Saved to SD");                                    // Log serial
+  } else {
+    Serial.println("SD write failed");                                // Jika gagal
+  }
+}
+
+// Kirim data suhu & kelembapan ke ThingSpeak
+void kirimThingSpeak() {
+  ThingSpeak.setField(1, suhu);                  // Field 1 = suhu
+  ThingSpeak.setField(2, kelembapan);            // Field 2 = kelembapan
+  int resp = ThingSpeak.writeFields(myChannelNumber, myWriteAPIKey); // Kirim data
+  if (resp == 200) Serial.println("ThingSpeak: OK"); // Jika sukses
+  else Serial.println("ThingSpeak error: " + String(resp)); // Jika gagal
+}
+
+// Kirim data otomatis ke Telegram setiap interval
+void kirimTelegramAuto() {
+  if (isnan(suhu) || isnan(kelembapan)) return; // Jika data tidak valid, keluar
+  String pesan = "📡 *Data Otomatis:*\n";        // Judul pesan
+  pesan += "🕒 " + waktuSekarang() + "\n";       // Waktu
+  pesan += "🌡 Suhu: *" + String(suhu,1) + "* °C\n"; // Suhu
+  pesan += "💧 Kelembapan: *" + String(kelembapan,0) + "* %"; // Kelembapan
+  bot.sendMessage(CHAT_ID, pesan, "Markdown");   // Kirim ke Telegram
+  Serial.println("Telegram auto sent");          // Tampilkan di serial
+}
+
+// Kirim peringatan jika suhu melebihi batas
+void cekAlertSuhu() {
+  if (isnan(suhu)) return;                       // Cek validitas data
+  if (suhu > SUHU_BATAS && !sudahKirimPeringatan) { // Jika suhu lewat batas & belum kirim
+    String warn = "🚨 *PERINGATAN SUHU TINGGI!*\n";   // Pesan peringatan
+    warn += "🕒 " + waktuSekarang() + "\n";           // Waktu
+    warn += "🌡 Suhu: *" + String(suhu,1) + "* °C\n"; // Suhu
+    warn += "Segera cek perangkat/ruangan.";          // Pesan tambahan
+    bot.sendMessage(CHAT_ID, warn, "Markdown");       // Kirim ke Telegram
+    sudahKirimPeringatan = true;                      // Tandai sudah kirim
+  } else if (suhu <= SUHU_BATAS - 1 && sudahKirimPeringatan) {
+    sudahKirimPeringatan = false; // Reset jika suhu sudah turun
+  }
+}
+
+// ======================== TELEGRAM HANDLER =========================
+void handleNewMessages(int numNewMessages) {
+  for (int i = 0; i < numNewMessages; i++) {               // Loop tiap pesan baru
+    String chat_id = bot.messages[i].chat_id;               // Ambil chat ID
+    String text = bot.messages[i].text;                     // Ambil isi pesan
+    text.toLowerCase();                                     // Ubah jadi huruf kecil semua
+
+    if (text == "/start") {                                 // Jika user kirim /start
+      String welcome = "Selamat datang di *FERSAAA* 🤖\n";  // Pesan sambutan
+      welcome += "Ketik `cek suhu` untuk mendapatkan data saat ini.";
+      bot.sendMessage(chat_id, welcome, "Markdown");        // Kirim pesan balik
+
+    } else if (text == "cek suhu") {                        // Jika kirim 'cek suhu'
+      String msg = "*📊 Data Terbaru:*\n";
+      msg += "🕒 " + waktuSekarang() + "\n";
+      msg += "🌡 Suhu: *" + String(suhu,1) + "* °C\n";
+      msg += "💧 Kelembapan: *" + String(kelembapan,0) + "* %";
+      bot.sendMessage(chat_id, msg, "Markdown");            // Kirim hasil data
+
+    } else {                                                // Jika perintah tidak dikenal
+      bot.sendMessage(chat_id, "Perintah tidak dikenal. Gunakan `cek suhu` atau `/start`.", "Markdown");
+    }
+  }
+}
+
+// ======================== SETUP =========================
+void setup() {
+  Serial.begin(115200);   // Mulai serial monitor
+  delay(300);             // Delay kecil agar stabil
+
+  OLED_ok = display.begin(SSD1306_SWITCHCAPVCC, 0x3C); // Inisialisasi OLED
+  display.clearDisplay();
+  display.display();
+
+  splashScreen(); // Tampilkan logo awal
+
+  if (rtc.begin()) {                // Coba mulai RTC
+    RTC_ok = true;                  // Jika sukses
+    //if (rtc.lostPower()) rtc.adjust(DateTime(F(__DATE__), F(__TIME__))); // Set waktu jika perlu
+  }
+
+  dht.begin();                      // Mulai sensor DHT11
+  delay(500);
+  float testTemp = dht.readTemperature();  // Coba baca sensor
+  if (!isnan(testTemp)) DHT11_ok = true;   // Jika berhasil, tandai OK
+
+  if (SD.begin(SD_CS)) MICRO_SD_ok = true; // Coba mulai SD card
+
+  tampilkanStatusPerangkat();       // Tampilkan status perangkat di OLED
+
+  WiFiManager wifiManager;          // Objek WiFiManager
+  wifiManager.autoConnect("FERSAAA_AP"); // Jika gagal konek WiFi, tampilkan portal AP
+  Serial.println("WiFi connected, IP: " + WiFi.localIP().toString()); // IP lokal
+
+  ThingSpeak.begin(client);         // Inisialisasi ThingSpeak
+  secureClient.setInsecure();       // Abaikan sertifikat HTTPS Telegram
+
+  updateSensor();                   // Update sensor pertama kali
+  lastLogMillis = lastTSMillis = lastTGMillis = lastBotMillis = millis(); // Reset waktu acuan
+}
+
+// ======================== LOOP =========================
+void loop() {  
+  unsigned long now = millis(); // Ambil waktu saat ini (dalam milidetik sejak ESP32 dinyalakan)
+
+  // Update data sensor dan tampilkan ke OLED setiap interval tertentu
+  if (now - lastLogMillis >= intervalLogging) { // Jika sudah melewati waktu logging
+    lastLogMillis = now;                        // Simpan waktu logging terakhir
+    updateSensor();                             // Baca ulang data suhu dan kelembapan dari sensor DHT
+    display.clearDisplay();                     // Bersihkan tampilan OLED
+    String dt = waktuSekarang();                // Ambil waktu sekarang dalam format teks (dd/mm/yyyy hh:mm:ss)
+    drawHeader(dt);                             // Tampilkan header (logo + waktu) di OLED
+    display.setTextSize(1);                     // Atur ukuran teks OLED
+    display.setCursor(6, 30); display.print("Temp : ");              // Tampilkan label "Temp :" di koordinat (6,30)
+    display.setCursor(56, 30); display.print(String(suhu,1) + " C"); // Tampilkan nilai suhu dengan 1 angka desimal di sebelah kanan
+    display.setCursor(6, 42); display.print("Humid: ");              // Tampilkan label "Humid:" di baris bawah
+    display.setCursor(56, 42); display.print(String(kelembapan,0) + " %"); // Tampilkan nilai kelembapan tanpa desimal
+    display.display();                         // Kirim semua buffer ke layar OLED untuk ditampilkan
+    simpanCSVtoSD();                            // Simpan data suhu dan kelembapan ke file CSV di SD card
+    cekAlertSuhu();                             // Cek apakah suhu melewati batas untuk mengirim peringatan Telegram
+  }
+
+  // Kirim data sensor ke ThingSpeak setiap interval tertentu
+  if (now - lastTSMillis >= intervalThingSpeak) { // Jika sudah melewati waktu kirim ThingSpeak
+    lastTSMillis = now;                           // Simpan waktu pengiriman terakhir
+    if (WiFi.status() == WL_CONNECTED) kirimThingSpeak(); // Jika WiFi masih terhubung, kirim data ke ThingSpeak
+  }
+
+  // Kirim data otomatis ke Telegram setiap 1 menit
+  if (now - lastTGMillis >= intervalTelegram) {  // Jika sudah melewati waktu kirim Telegram otomatis
+    lastTGMillis = now;                          // Simpan waktu kirim terakhir
+    if (WiFi.status() == WL_CONNECTED) kirimTelegramAuto(); // Jika WiFi masih terhubung, kirim pesan otomatis ke Telegram
+  }
+
+  // Cek apakah ada pesan baru masuk ke Telegram
+  if (now - lastBotMillis > BOT_MTBS) {          // Jika sudah melewati waktu polling bot
+    lastBotMillis = now;                         // Simpan waktu terakhir polling
+    if (WiFi.status() == WL_CONNECTED) {         // Pastikan koneksi WiFi masih aktif
+      int numNew = bot.getUpdates(bot.last_message_received + 1); // Ambil jumlah pesan baru dari Telegram
+      while (numNew) {                           // Selama masih ada pesan baru
+        handleNewMessages(numNew);               // Proses semua pesan baru
+        numNew = bot.getUpdates(bot.last_message_received + 1); // Cek lagi jika masih ada pesan belum terbaca
+      }
+    }
+  }
+
+  delay(10); // Beri jeda kecil 10 ms agar loop tidak terlalu cepat dan sistem lebih stabil
+}
